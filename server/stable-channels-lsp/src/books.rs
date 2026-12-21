@@ -127,7 +127,7 @@ pub(crate) enum ForwardSide {
     IntoUser,
 }
 
-/// Whether LDK's per-channel forwarding totals include a forward: ldk-node 179b4b2 (LDK Server d7e7a2e) `ForwardingStore::record_forward` counts one HTLC each way with a known fee and an incoming HTLC id, which the event doesn't carry, and skips the rest.
+/// Whether LDK's per-channel forwarding totals include a forward: ldk-node 179b4b2 and 0.8.0-rc.1 (LDK Server d7e7a2e, e3553094) `ForwardingStore::record_forward` counts one HTLC each way with a known fee and an incoming HTLC id, which the event doesn't carry, and skips the rest.
 pub(crate) fn counted_by_ldk(prev_htlcs: usize, next_htlcs: usize, fee_earned_msat: Option<u64>) -> bool {
     prev_htlcs == 1 && next_htlcs == 1 && fee_earned_msat.is_some()
 }

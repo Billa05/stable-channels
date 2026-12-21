@@ -664,7 +664,7 @@ fn payment_failure_reason_name(reason: Option<i32>) -> Option<String> {
 }
 
 /// LDK Server rev this daemon's ldk-server-client is pinned to; a test keeps it equal to Cargo.toml.
-const PINNED_LDK_SERVER_REV: &str = "d7e7a2e7";
+const PINNED_LDK_SERVER_REV: &str = "e3553094";
 
 /// Whether LDK Server's reported build (`<version> (<git commit>)`) is the pinned rev; None when it reports no build.
 fn ldk_server_matches_pin(ldk_server_version: Option<&str>) -> Option<bool> {
@@ -3797,9 +3797,9 @@ mod tests {
 
     #[test]
     fn connected_row_names_the_ldk_server_build_and_whether_it_matches_the_pin() {
-        let d = connected_audit_data(Some("event-stream-gap-1"), Some("0.1.0 (d7e7a2e708664af922c53c786ad6a5df622f5dd8)"));
+        let d = connected_audit_data(Some("event-stream-gap-1"), Some("0.1.0 (e355309443c83304e517ef147dbf89a2669f94a6)"));
         assert_eq!(d["correlation_id"], "event-stream-gap-1");
-        assert_eq!(d["ldk_server_version"], "0.1.0 (d7e7a2e708664af922c53c786ad6a5df622f5dd8)");
+        assert_eq!(d["ldk_server_version"], "0.1.0 (e355309443c83304e517ef147dbf89a2669f94a6)");
         assert_eq!(d["expected_ldk_server_rev"], PINNED_LDK_SERVER_REV);
         assert_eq!(d["ldk_server_matches_pin"], true);
         assert_eq!(connected_audit_data(None, Some("0.1.0 (aa2d60f51ebacc7edd5dbdfb90b53a9c73ee0bd3)"))["ldk_server_matches_pin"], false);

@@ -735,6 +735,25 @@ const STABILITY_TOP_UP_ALARM_REPEAT_SECS: i64 = 86_400;
 const BOOKS_NOT_STARTED_TICKS: u32 = 60;
 /// How many times an event waits a second for the node to answer about a top-up before it is handled anyway.
 const TOP_UP_LOOKUP_ATTEMPTS: u32 = 3;
+/// How long a top-up the node lists as failed must have been gone from its channel before it is booked as failed, so a claim the node has not recorded yet is not missed.
+const TOP_UP_FAILURE_SETTLE_SECS: i64 = 60;
+
+/// Whether the node's balances may still hold a payment to a stable channel: an HTLC listed under its hash, or, as a dust HTLC has no entry of its own, a rounded total on its channel that could include it.
+fn payment_maybe_held(
+    balances: &[ldk_server_client::ldk_server_grpc::types::LightningBalance],
+    payment_hash: &str,
+    channel_id: Option<&str>,
+    amount_msat: u64,
+) -> bool {
+    use ldk_server_client::ldk_server_grpc::types::lightning_balance::BalanceType;
+    balances.iter().any(|balance| match balance.balance_type.as_ref() {
+        Some(BalanceType::MaybeTimeoutClaimableHtlc(htlc)) => htlc.payment_hash.eq_ignore_ascii_case(payment_hash),
+        Some(BalanceType::ClaimableOnChannelClose(open)) => {
+            channel_id.is_some_and(|id| open.channel_id.eq_ignore_ascii_case(id)) && open.outbound_payment_htlc_rounded_msat >= amount_msat.max(1)
+        }
+        _ => false,
+    })
+}
 
 /// A fresh keysend preimage and the id LDK Node gives the payment, which is the preimage's SHA-256. None if the system gives no randomness.
 fn new_keysend_preimage() -> Option<(String, String)> {
@@ -830,6 +849,8 @@ pub struct StableChannelManager {
     top_up_alarms: std::collections::HashMap<(String, &'static str), i64>,
     /// Whether the last pass over the top-ups on the way could not read them or could not ask the node about one of them.
     top_up_lookup_failed: bool,
+    /// When each top-up the node lists as failed was first seen gone from its channel, by payment id.
+    top_up_failures_seen: std::collections::HashMap<String, i64>,
     /// Top-ups the last pass could not ask the node about or could not book, as (payment id, channel).
     top_ups_unresolved: Vec<(String, String)>,
     /// Whether the unreadable list of top-ups has been reported for the current episode.
@@ -1333,7 +1354,7 @@ impl StableChannelManager {
             return Ok(TopUpSettlement::ChannelMissing);
         }
         self.top_up_alarms.retain(|(id, _), _| id != payment_id);
-        if claim.after_release {
+        if claim.after_release || claim.after_failure {
             // Its sats did reach the user, so they are booked; whatever was paid in its place since is now above par.
             stable_channels::audit::audit_event(
                 "STABILITY_TOP_UP_RELEASE_CONFLICT",
@@ -1341,7 +1362,7 @@ impl StableChannelManager {
                     "payment_id": payment_id,
                     "user_channel_id": claim.user_channel_id,
                     "top_up_sats": claim.top_up_sats,
-                    "released_as": "not_arrived",
+                    "released_as": if claim.after_failure { "failed" } else { "not_arrived" },
                     "node_reports": "claimed",
                     "dedup_key": format!("lsp:stability-top-up-release-conflict:{payment_id}"),
                 }),
@@ -1458,6 +1479,38 @@ impl StableChannelManager {
         }
     }
 
+    /// Whether a top-up the node lists as failed is gone from its channel and was already gone `TOP_UP_FAILURE_SETTLE_SECS` ago. The node's balances are read once per pass, and a failed read keeps it waiting.
+    async fn top_up_failure_settled(
+        &mut self,
+        ldk: &dyn LdkServerCalls,
+        balances: &mut Option<Option<Vec<ldk_server_client::ldk_server_grpc::types::LightningBalance>>>,
+        payment_id: &str,
+        user_channel_id: &str,
+        amount_msat: u64,
+        now: i64,
+    ) -> bool {
+        if balances.is_none() {
+            *balances = Some(match ldk.get_balances(GetBalancesRequest {}).await {
+                Ok(response) => Some(response.lightning_balances),
+                Err(error) => {
+                    tracing::warn!("[stable] balance read for failed top-up {} failed: {}", payment_id, error);
+                    None
+                }
+            });
+        }
+        let Some(Some(balances)) = balances.as_ref() else {
+            return false;
+        };
+        let uid = parse_user_channel_id(user_channel_id);
+        let channel_id = self.stable_channels.iter().find(|sc| uid == Some(sc.user_channel_id)).map(|sc| sc.channel_id.to_string());
+        if payment_maybe_held(balances, payment_id, channel_id.as_deref(), amount_msat) {
+            self.top_up_failures_seen.remove(payment_id);
+            return false;
+        }
+        let first_seen = *self.top_up_failures_seen.entry(payment_id.to_owned()).or_insert(now);
+        now.saturating_sub(first_seen) >= TOP_UP_FAILURE_SETTLE_SECS
+    }
+
     /// Ask the node about every top-up still on the way and book the ones it reports claimed or failed. Returns the channels that still have one outstanding, or None when that cannot be established.
     pub(crate) async fn resolve_top_ups_in_flight(
         &mut self,
@@ -1483,6 +1536,8 @@ impl StableChannelManager {
         self.top_ups_unreadable_reported = false;
         let now = Self::unix_time_secs();
         let mut outstanding = std::collections::HashSet::new();
+        let mut balances = None;
+        self.top_up_failures_seen.retain(|_, first_seen| now.saturating_sub(*first_seen) < TOP_UP_MAX_IN_FLIGHT_SECS);
         for top_up in top_ups {
             let payment_id = top_up.payment_id.as_str();
             if self.correction_pending(&top_up.user_channel_id) {
@@ -1511,7 +1566,22 @@ impl StableChannelManager {
                 self.settle_stability_top_up(payment_id, payment.amount_msat, payment.fee_paid_msat)
                     .map(|settlement| settlement != TopUpSettlement::ChannelMissing)
             } else if status == Some(PaymentStatus::Failed as i32) {
-                self.fail_stability_top_up(payment_id).map(|_| true)
+                let payment = payment.unwrap_or_default();
+                if payment.fee_paid_msat.is_some() {
+                    // The node sets a payment's fee only once it is claimed, so a failed record with a fee was claimed first.
+                    tracing::warn!("[stable] top-up {} reads failed after its claim; booking it as claimed", payment_id);
+                    self.settle_stability_top_up(payment_id, payment.amount_msat, payment.fee_paid_msat)
+                        .map(|settlement| settlement != TopUpSettlement::ChannelMissing)
+                } else if self
+                    .top_up_failure_settled(ldk, &mut balances, payment_id, &top_up.user_channel_id, payment.amount_msat.unwrap_or(top_up.top_up_sats.saturating_mul(1000)), now)
+                    .await
+                {
+                    self.top_up_failures_seen.remove(payment_id);
+                    self.fail_stability_top_up(payment_id).map(|_| true)
+                } else {
+                    self.report_waiting_top_up(payment_id, &top_up.user_channel_id, false, now.saturating_sub(top_up.recorded_at));
+                    Ok(false)
+                }
             } else {
                 self.report_waiting_top_up(payment_id, &top_up.user_channel_id, status.is_none(), now.saturating_sub(top_up.recorded_at));
                 Ok(false)
@@ -1545,6 +1615,7 @@ impl StableChannelManager {
             }
         };
         let now = Self::unix_time_secs();
+        let mut balances = None;
         for (payment_id, user_channel_id, recorded_at) in pending {
             if self.correction_pending(&user_channel_id) {
                 continue;
@@ -1567,9 +1638,17 @@ impl StableChannelManager {
                 self.report_waiting_top_up(&payment_id, &user_channel_id, true, now.saturating_sub(recorded_at));
                 continue;
             };
-            if payment.status == PaymentStatus::Failed as i32 {
-                self.handle_failed_stability_payment(&payment_id);
-            } else if payment.status == PaymentStatus::Succeeded as i32 {
+            // The node sets a payment's fee only once it is claimed, so a failed record with a fee was claimed first.
+            let failed = payment.status == PaymentStatus::Failed as i32;
+            let claimed = payment.status == PaymentStatus::Succeeded as i32 || (failed && payment.fee_paid_msat.is_some());
+            if failed && !claimed {
+                if self.top_up_failure_settled(ldk, &mut balances, &payment_id, &user_channel_id, payment.amount_msat.unwrap_or(1), now).await {
+                    self.top_up_failures_seen.remove(&payment_id);
+                    self.handle_failed_stability_payment(&payment_id);
+                } else {
+                    self.report_waiting_top_up(&payment_id, &user_channel_id, false, now.saturating_sub(recorded_at));
+                }
+            } else if claimed {
                 if let Err(error) = self.db.mark_settlement_succeeded(&payment_id, payment.amount_msat, payment.fee_paid_msat, Some("outbound")) {
                     stable_channels::audit::audit_event(
                         "DB_WRITE_FAILED",
@@ -1655,6 +1734,7 @@ impl StableChannelManager {
             books_due: false,
             books_stalled_ticks: 0,
             top_up_alarms: std::collections::HashMap::new(),
+            top_up_failures_seen: std::collections::HashMap::new(),
             top_up_lookup_failed: false,
             top_ups_unresolved: Vec::new(),
             top_ups_unreadable_reported: false,
@@ -8934,6 +9014,21 @@ pub(crate) mod tests {
         }
     }
 
+    /// A minute passes for every top-up the node lists as failed and that was seen gone from its channel.
+    fn a_minute_passes_for_failed_top_ups(mgr: &mut StableChannelManager) {
+        for first_seen in mgr.top_up_failures_seen.values_mut() {
+            *first_seen -= TOP_UP_FAILURE_SETTLE_SECS;
+        }
+    }
+
+    /// The node lists a 12,500-sat payment to the user under `payment_hash` as still in the channel.
+    fn top_up_still_held(ldk: &FakeLdkServer, payment_hash: &str) {
+        use ldk_server_client::ldk_server_grpc::types::{lightning_balance::BalanceType, MaybeTimeoutClaimableHtlc};
+        *ldk.lightning_balances.lock().unwrap() = vec![GrpcLightningBalance { balance_type: Some(BalanceType::MaybeTimeoutClaimableHtlc(MaybeTimeoutClaimableHtlc {
+            channel_id: CHANNEL_ID_HEX.to_owned(), amount_satoshis: 12_500, payment_hash: payment_hash.to_owned(), outbound_payment: true, ..Default::default()
+        })) }];
+    }
+
     #[tokio::test]
     async fn sent_top_up_leaves_the_books_alone_and_is_not_repeated() {
         let (mut mgr, ldk, push) = top_up_in_flight().await;
@@ -9121,6 +9216,9 @@ pub(crate) mod tests {
                 assert_channel_books(&mgr, 50.0, 62_500);
                 assert_eq!(top_up_sats_sent(&ldk), [12_500]);
             } else {
+                tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+                assert_eq!(top_up_sats_sent(&ldk), [12_500]);
+                a_minute_passes_for_failed_top_ups(&mut mgr);
                 tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
                 assert_channel_books(&mgr, 50.0, 50_000);
                 assert_eq!(top_up_sats_sent(&ldk), [12_500, 12_500]);
@@ -9555,10 +9653,145 @@ pub(crate) mod tests {
         let refused = mgr.db.stability_top_ups_in_flight().unwrap()[0].payment_id.clone();
 
         tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+        assert_eq!(stability_outcome(&mgr, &refused), "pending", "the node lists it failed and it is gone from the channel, but only since this pass");
+        assert!(top_up_sats_sent(&ldk).is_empty());
+        a_minute_passes_for_failed_top_ups(&mut mgr);
+        tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
         assert_eq!(stability_outcome(&mgr, &refused), "failed");
-        assert_eq!(top_up_sats_sent(&ldk), [12_500], "the node reports the first one failed, so the same tick pays a new one");
+        assert_eq!(top_up_sats_sent(&ldk), [12_500], "it has stayed gone for a minute, so the same tick pays a new one");
         assert_ne!(id_of_send(&ldk, 0), refused, "a new payment, not the refused one again");
         assert_channel_books(&mgr, 50.0, 50_000);
+    }
+
+    #[tokio::test]
+    async fn a_top_up_the_node_lists_failed_is_paid_again_only_once_it_has_left_the_channel() {
+        use ldk_server_client::ldk_server_grpc::types::{lightning_balance::BalanceType, ClaimableOnChannelClose};
+        let (mut mgr, ldk, push) = top_up_in_flight().await;
+        node_reports(&ldk, "fake-payment-id", PaymentStatus::Failed);
+        top_up_still_held(&ldk, "FAKE-PAYMENT-ID");
+        for _ in 0..3 {
+            tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+            a_minute_passes_for_failed_top_ups(&mut mgr);
+        }
+        assert_eq!(stability_outcome(&mgr, "fake-payment-id"), "pending", "it is still in the channel, so it may yet be claimed");
+        assert_eq!(top_up_sats_sent(&ldk), [12_500]);
+        assert_channel_books(&mgr, 50.0, 50_000);
+
+        // Seen gone once and then listed again, it starts its minute afresh once it is gone again.
+        ldk.lightning_balances.lock().unwrap().clear();
+        tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+        assert_eq!(stability_outcome(&mgr, "fake-payment-id"), "pending");
+
+        // A dust payment has no entry of its own, so the channel's rounded total stands for it.
+        *ldk.lightning_balances.lock().unwrap() = vec![GrpcLightningBalance { balance_type: Some(BalanceType::ClaimableOnChannelClose(ClaimableOnChannelClose {
+            channel_id: CHANNEL_ID_HEX.to_owned(), amount_satoshis: 37_500, outbound_payment_htlc_rounded_msat: 12_500_000, ..Default::default()
+        })) }];
+        for _ in 0..2 {
+            tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+            a_minute_passes_for_failed_top_ups(&mut mgr);
+        }
+        assert_eq!(stability_outcome(&mgr, "fake-payment-id"), "pending");
+
+        // A balance read that fails keeps it waiting.
+        ldk.lightning_balances.lock().unwrap().clear();
+        ldk.balances_fail.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+            a_minute_passes_for_failed_top_ups(&mut mgr);
+        }
+        assert_eq!(stability_outcome(&mgr, "fake-payment-id"), "pending");
+        assert_eq!(top_up_sats_sent(&ldk), [12_500]);
+
+        // Gone from the channel, it is failed once it has stayed gone for a minute, and the next one goes out.
+        ldk.balances_fail.store(false, Ordering::SeqCst);
+        tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+        assert_eq!(stability_outcome(&mgr, "fake-payment-id"), "pending");
+        a_minute_passes_for_failed_top_ups(&mut mgr);
+        tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+        assert_eq!(stability_outcome(&mgr, "fake-payment-id"), "failed");
+        assert_eq!(top_up_sats_sent(&ldk), [12_500, 12_500]);
+    }
+
+    #[tokio::test]
+    async fn a_top_up_marked_failed_that_is_claimed_after_all_is_still_booked_once() {
+        let _guard = AUDIT_TEST_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut mgr, ldk, push) = top_up_in_flight().await;
+        node_reports(&ldk, "fake-payment-id", PaymentStatus::Failed);
+        tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+        a_minute_passes_for_failed_top_ups(&mut mgr);
+        tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+        assert_eq!(stability_outcome(&mgr, "fake-payment-id"), "failed");
+        assert_eq!(top_up_sats_sent(&ldk), [12_500, 12_500]);
+
+        // The node reports the first payment claimed after all, and the second one lands as well.
+        set_receiver_sats(&ldk, 75_000);
+        stable_channels::audit::enable_test_capture();
+        dispatch_sync_outcome(&mut mgr, &ldk, "fake-payment-id", true).await;
+        assert_channel_books(&mgr, 50.0, 62_500);
+        dispatch_sync_outcome(&mut mgr, &ldk, "fake-payment-id-2", true).await;
+        dispatch_sync_outcome(&mut mgr, &ldk, "fake-payment-id", true).await;
+        tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
+        let events = stable_channels::audit::drain_test_capture();
+        stable_channels::audit::disable_test_capture();
+
+        assert_channel_books(&mgr, 50.0, 75_000);
+        assert_eq!(stability_outcome(&mgr, "fake-payment-id"), "succeeded");
+        let conflicts: Vec<_> = events.iter().filter(|(event, _)| event == "STABILITY_TOP_UP_RELEASE_CONFLICT").collect();
+        assert_eq!(conflicts.len(), 1, "the double payment must be on record");
+        assert_eq!(conflicts[0].1["released_as"], "failed");
+        assert_eq!(top_up_sats_sent(&ldk), [12_500, 12_500], "every sat that reached the user is in the books, so nothing more is owed");
+    }
+
+    #[tokio::test]
+    async fn a_top_up_the_node_lists_failed_after_its_claim_is_booked_as_claimed() {
+        let (mut mgr, ldk, push) = top_up_in_flight().await;
+        *ldk.payments.lock().unwrap() = vec![GrpcPayment {
+            payment_id: "fake-payment-id".into(), amount_msat: Some(12_500_000), fee_paid_msat: Some(0), direction: 1, status: PaymentStatus::Failed as i32, ..Default::default()
+        }];
+        set_receiver_sats(&ldk, 62_500);
+        tick_past_cooldown(&mut mgr, &ldk, &push, 3).await;
+        assert_eq!(stability_outcome(&mgr, "fake-payment-id"), "succeeded");
+        assert_channel_books(&mgr, 50.0, 62_500);
+        assert_eq!(top_up_sats_sent(&ldk), [12_500], "it was claimed, so nothing is owed");
+    }
+
+    #[tokio::test]
+    async fn a_top_up_booked_before_the_upgrade_is_rolled_back_only_once_it_has_left_the_channel_unclaimed() {
+        for claimed in [false, true] {
+            let mut mgr = make_manager();
+            let ldk = FakeLdkServer::new(vec![make_channel(
+                CHANNEL_ID_HEX, USER_CHANNEL_ID_DECIMAL, COUNTERPARTY_HEX, 100_000, 50_000_000, true,
+            )]);
+            mgr.edit_stable_channel(CHANNEL_ID_HEX, Some(50.0), None, &ldk as &dyn LdkServerCalls, 100_000.0).await;
+            assert!(mgr.db.record_stability_settlement_with_rollback(
+                "old-top-up", USER_CHANNEL_ID_DECIMAL, CHANNEL_ID_HEX, 50_000, 62_500, 0, 50.0, 0, 12_500_000, "lsp_to_user", COUNTERPARTY_HEX, None,
+            ).unwrap());
+            mgr.stable_channels[0].backing_sats = 62_500;
+            *ldk.payments.lock().unwrap() = vec![GrpcPayment {
+                payment_id: "old-top-up".into(), amount_msat: Some(12_500_000), fee_paid_msat: claimed.then_some(0), direction: 1, status: PaymentStatus::Failed as i32, ..Default::default()
+            }];
+            if claimed {
+                mgr.resolve_top_ups_in_flight(&ldk).await;
+                assert!(mgr.db.legacy_stability_payments_pending().unwrap().is_empty());
+                assert_eq!(stability_outcome(&mgr, "old-top-up"), "succeeded");
+                assert_channel_books(&mgr, 50.0, 62_500);
+                continue;
+            }
+            top_up_still_held(&ldk, "old-top-up");
+            for _ in 0..3 {
+                mgr.resolve_top_ups_in_flight(&ldk).await;
+                a_minute_passes_for_failed_top_ups(&mut mgr);
+            }
+            assert_eq!(mgr.db.legacy_stability_payments_pending().unwrap().len(), 1, "it is still in the channel");
+            assert_channel_books(&mgr, 50.0, 62_500);
+            ldk.lightning_balances.lock().unwrap().clear();
+            mgr.resolve_top_ups_in_flight(&ldk).await;
+            assert_channel_books(&mgr, 50.0, 62_500);
+            a_minute_passes_for_failed_top_ups(&mut mgr);
+            mgr.resolve_top_ups_in_flight(&ldk).await;
+            assert!(mgr.db.legacy_stability_payments_pending().unwrap().is_empty());
+            assert_channel_books(&mgr, 50.0, 50_000);
+        }
     }
 
     #[tokio::test]
@@ -9705,6 +9938,8 @@ pub(crate) mod tests {
 
         mgr.pending_book_updates.clear();
         mgr.resolve_top_ups_in_flight(&ldk).await;
+        a_minute_passes_for_failed_top_ups(&mut mgr);
+        mgr.resolve_top_ups_in_flight(&ldk).await;
         assert_channel_books(&mgr, 50.0, 50_000);
     }
 
@@ -9730,6 +9965,11 @@ pub(crate) mod tests {
             }
 
             mgr.run_tick(&ldk as &dyn LdkServerCalls, &push, 80_000.0).await;
+            if status == PaymentStatus::Failed {
+                assert_channel_books(&mgr, 50.0, 62_500);
+                a_minute_passes_for_failed_top_ups(&mut mgr);
+                mgr.run_tick(&ldk as &dyn LdkServerCalls, &push, 80_000.0).await;
+            }
 
             assert!(mgr.db.legacy_stability_payments_pending().unwrap().is_empty(), "{status:?}: the row must not stay pending forever");
             if status == PaymentStatus::Failed {
@@ -10112,6 +10352,8 @@ pub(crate) mod tests {
             let outcome = release(&mut mgr, &ldk, "fake-payment-id", status == PaymentStatus::Failed, true).await;
             assert!(!outcome.ok && outcome.status.contains("so it is not released"), "{}", outcome.status);
             assert_eq!(mgr.db.stability_top_ups_in_flight().unwrap().len(), 1);
+            tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
+            a_minute_passes_for_failed_top_ups(&mut mgr);
             tick_past_cooldown(&mut mgr, &ldk, &push, 1).await;
             assert!(mgr.db.stability_top_ups_in_flight().unwrap().iter().all(|top_up| top_up.payment_id != "fake-payment-id"));
             assert_eq!(mgr.stable_channels[0].backing_sats, if status == PaymentStatus::Succeeded { 62_500 } else { 50_000 });
@@ -15208,6 +15450,9 @@ pub(crate) mod tests {
             channel_id: CHANNEL_ID_HEX.into(),
             user_channel_id: USER_CHANNEL_ID_DECIMAL.into(),
             counterparty_node_id: COUNTERPARTY_HEX.into(),
+            reason: None,
+            reason_message: None,
+            parameters: None,
         });
         for event in [negotiated.clone(), negotiated, failed] {
             let outcome = crate::event_loop::dispatch_event(Some(event), &mut mgr, &db, &fake, 80_000.0, None).await;

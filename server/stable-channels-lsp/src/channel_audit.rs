@@ -232,6 +232,9 @@ mod tests {
             channel_id: CHANNEL.into(),
             user_channel_id: UCID.into(),
             counterparty_node_id: PEER.into(),
+            reason: None,
+            reason_message: None,
+            parameters: None,
         });
         assert_eq!(d["channel_id"], CHANNEL);
         assert_eq!(d["user_channel_id"], UCID);

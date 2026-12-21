@@ -9,6 +9,9 @@ use ldk_server_client::ldk_server_grpc::api::*;
 
 /// Generous on purpose: a send that times out may still go out, and a top-up whose send never reached LDK Server waits for the operator.
 pub(crate) const LDK_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The wait before sending again a request LDK Server turned away unread; it doubles on each retry up to `TURNED_AWAY_MAX_WAIT`.
+const TURNED_AWAY_FIRST_WAIT: Duration = Duration::from_millis(20);
+const TURNED_AWAY_MAX_WAIT: Duration = Duration::from_millis(500);
 
 /// The only handle the daemon has on LDK Server; the raw client is never handed out, so no call can skip the limit.
 pub struct LdkClient {
@@ -27,7 +30,26 @@ impl LdkClient {
 
     /// Bounded only until the stream opens: an open stream can stay quiet for hours.
     pub async fn subscribe_events(&self) -> Result<EventStream, LdkServerError> {
-        within(self.limit, "subscribe_events", self.inner.subscribe_events()).await
+        within(self.limit, "subscribe_events", until_read(|| self.inner.subscribe_events())).await
+    }
+}
+
+/// Whether LDK Server turned the request away before reading it, as it does while two requests from this address are already being read; nothing ran, so it is safe to send again.
+pub(crate) fn turned_away_unread(error: &LdkServerError) -> bool {
+    error.error_code == LdkServerErrorCode::InternalError && error.message.ends_with("Too many concurrent requests")
+}
+
+/// Sends a request again, after a short wait, for as long as LDK Server turns it away unread; the caller's time limit bounds the retries.
+async fn until_read<T, F: Future<Output = Result<T, LdkServerError>>>(mut send: impl FnMut() -> F) -> Result<T, LdkServerError> {
+    let mut wait = TURNED_AWAY_FIRST_WAIT;
+    loop {
+        match send().await {
+            Err(error) if turned_away_unread(&error) => {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(TURNED_AWAY_MAX_WAIT);
+            }
+            outcome => return outcome,
+        }
     }
 }
 
@@ -58,7 +80,7 @@ macro_rules! bounded_calls {
     ($($method:ident: $request:ident => $response:ident,)*) => {
         impl LdkClient {
             $(pub async fn $method(&self, request: $request) -> Result<$response, LdkServerError> {
-                within(self.limit, stringify!($method), self.inner.$method(request)).await
+                within(self.limit, stringify!($method), until_read(|| self.inner.$method(request.clone()))).await
             })*
         }
     };
@@ -191,6 +213,51 @@ mod tests {
             .expect("no stream from a server that never answers");
         assert_eq!(error.error_code, LdkServerErrorCode::InternalError);
         assert!(error.message.contains("subscribe_events"), "{}", error.message);
+    }
+
+    // As ldk-server-client reports LDK Server's refusal of a request beyond the two it reads at once from one address.
+    fn turned_away() -> LdkServerError {
+        LdkServerError::new(LdkServerErrorCode::InternalError, "gRPC stream became unavailable: Too many concurrent requests")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_ldk_server_turned_away_unread_is_sent_again_until_it_is_read() {
+        let sent = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        let answered = within(LDK_CALL_TIMEOUT, "spontaneous_send", until_read(|| {
+            let attempt = sent.fetch_add(1, Ordering::SeqCst);
+            async move { if attempt < 2 { Err(turned_away()) } else { Ok(7) } }
+        }))
+        .await;
+        assert_eq!(answered, Ok(7));
+        assert_eq!(sent.load(Ordering::SeqCst), 3);
+        assert_eq!(tokio::time::Instant::now() - started, TURNED_AWAY_FIRST_WAIT * 3, "20 ms, then 40 ms");
+
+        // Any other answer, a stream that closes included, is the call's own.
+        for error in [
+            LdkServerError::new(LdkServerErrorCode::InternalError, "gRPC stream became unavailable: server shutting down"),
+            LdkServerError::new(LdkServerErrorCode::LightningError, "Too many concurrent requests"),
+        ] {
+            let sent = AtomicUsize::new(0);
+            let outcome = within(LDK_CALL_TIMEOUT, "list_channels", until_read(|| {
+                sent.fetch_add(1, Ordering::SeqCst);
+                let error = error.clone();
+                async move { Err::<(), _>(error) }
+            }))
+            .await;
+            assert_eq!(outcome, Err(error));
+            assert_eq!(sent.load(Ordering::SeqCst), 1);
+        }
+        assert!(turned_away_unread(&turned_away()) && unanswered(&turned_away()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_ldk_server_keeps_turning_away_fails_at_the_limit() {
+        let started = tokio::time::Instant::now();
+        let error = within(LDK_CALL_TIMEOUT, "get_balances", until_read(|| async { Err::<(), _>(turned_away()) })).await.unwrap_err();
+        assert_eq!(tokio::time::Instant::now() - started, LDK_CALL_TIMEOUT);
+        assert_eq!(error.error_code, LdkServerErrorCode::InternalError);
+        assert!(error.message.contains("get_balances"), "{}", error.message);
     }
 
     #[tokio::test(start_paused = true)]

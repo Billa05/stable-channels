@@ -1039,6 +1039,7 @@ async fn start_splice(
         user_channel_id: channel.user_channel_id.clone(),
         counterparty_node_id: attempt.counterparty.clone(),
         amount: Some(splice_in_request::Amount::SpliceAmountSats(attempt.amount_sats)),
+        min_fee_rate_sat_per_vb: None,
     };
     match timeout(Duration::from_secs(SPLICE_IN_TIMEOUT_SECS), ldk.splice_in(request)).await {
         Ok(Ok(_)) => {

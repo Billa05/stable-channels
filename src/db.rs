@@ -79,6 +79,8 @@ pub struct StabilityTopUpClaim {
     pub sent_at: i64,
     /// True when an operator had released it as not arrived before the node reported it claimed.
     pub after_release: bool,
+    /// True when it had been marked failed before the node reported it claimed.
+    pub after_failure: bool,
 }
 
 /// Result of consuming a failed outbound stability settlement that moved backing when it was sent.
@@ -95,18 +97,18 @@ pub struct StabilityRollback {
     pub applied: bool,
 }
 
-/// Channel, sats, send time, released flag and paid-back sats of a pending top-up that is booked on claim. With `or_released` one an operator released as not arrived counts too.
-fn pending_top_up(conn: &Connection, payment_id: &str, or_released: bool) -> SqliteResult<Option<(String, i64, i64, bool, i64)>> {
-    let row: Option<(Option<String>, i64, i64, bool, i64)> = conn
+/// Channel, sats, send time, outcome and paid-back sats of a pending top-up that is booked on claim. With `or_dropped` one released as not arrived or marked failed counts too, since a claim means its sats reached the user.
+fn pending_top_up(conn: &Connection, payment_id: &str, or_dropped: bool) -> SqliteResult<Option<(String, i64, i64, String, i64)>> {
+    let row: Option<(Option<String>, i64, i64, String, i64)> = conn
         .query_row(
-            "SELECT user_channel_id, top_up_sats, recorded_at, outcome = 'released', COALESCE(top_up_offset_sats, 0) FROM settlement_payments
+            "SELECT user_channel_id, top_up_sats, recorded_at, outcome, COALESCE(top_up_offset_sats, 0) FROM settlement_payments
              WHERE payment_id = ?1 AND kind = 'stability' AND top_up_sats IS NOT NULL
-               AND (outcome = 'pending' OR (?2 AND outcome = 'released'))",
-            params![payment_id, or_released],
+               AND (outcome = 'pending' OR (?2 AND outcome IN ('released', 'failed')))",
+            params![payment_id, or_dropped],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()?;
-    Ok(row.and_then(|(user_channel_id, sats, sent_at, released, offset)| Some((user_channel_id?, sats, sent_at, released, offset)).filter(|(_, sats, ..)| *sats > 0)))
+    Ok(row.and_then(|(user_channel_id, sats, sent_at, outcome, offset)| Some((user_channel_id?, sats, sent_at, outcome, offset)).filter(|(_, sats, ..)| *sats > 0)))
 }
 
 /// The wallet paid `sats` to the LSP that backing could not take. They are taken off a top-up still pending for the channel, which arrived unbooked if they were part of it; if they were not, the next stability check sends them back. Returns the sats taken off.
@@ -5316,7 +5318,7 @@ impl Database {
         rows.collect()
     }
 
-    /// Mark a top-up claimed and add its sats to the channel's backing in one transaction. The transition to succeeded makes it apply once; None means there was nothing to claim. One an operator released as not arrived is still booked, since its sats did reach the user. Open books keep it whole in the same transaction, for a books pass to book once a listing shows its peer with this one channel.
+    /// Mark a top-up claimed and add its sats to the channel's backing in one transaction. The transition to succeeded makes it apply once; None means there was nothing to claim. One an operator released as not arrived, or one marked failed, is still booked, since its sats did reach the user. Open books keep it whole in the same transaction, for a books pass to book once a listing shows its peer with this one channel.
     pub fn claim_stability_top_up(
         &self,
         payment_id: &str,
@@ -5325,18 +5327,19 @@ impl Database {
     ) -> SqliteResult<Option<StabilityTopUpClaim>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let Some((user_channel_id, top_up_sats, sent_at, after_release, offset_sats)) = pending_top_up(&tx, payment_id, true)? else {
+        let Some((user_channel_id, top_up_sats, sent_at, outcome, offset_sats)) = pending_top_up(&tx, payment_id, true)? else {
             return Ok(None);
         };
+        let (after_release, after_failure) = (outcome == "released", outcome == "failed");
         // What the wallet already paid back of it never stayed in the channel, so only the rest is backing.
         let booked_sats = top_up_sats.saturating_sub(offset_sats).max(0);
         let Some(before) = channel_books(&tx, &user_channel_id)? else {
             // Settling it without its books would let the next tick pay the same need again.
-            return Ok(Some(StabilityTopUpClaim { user_channel_id, top_up_sats: top_up_sats as u64, booked_sats: booked_sats as u64, backing_sats_after: None, sent_at, after_release }));
+            return Ok(Some(StabilityTopUpClaim { user_channel_id, top_up_sats: top_up_sats as u64, booked_sats: booked_sats as u64, backing_sats_after: None, sent_at, after_release, after_failure }));
         };
         if tx.execute(
             "UPDATE settlement_payments SET outcome = 'succeeded'
-             WHERE payment_id = ?1 AND outcome IN ('pending', 'released') AND top_up_sats IS NOT NULL",
+             WHERE payment_id = ?1 AND outcome IN ('pending', 'released', 'failed') AND top_up_sats IS NOT NULL",
             params![payment_id],
         )? != 1
         {
@@ -5422,6 +5425,7 @@ impl Database {
             backing_sats_after: after.and_then(|row| u64::try_from(row.3).ok()),
             sent_at,
             after_release,
+            after_failure,
         }))
     }
 
@@ -8843,10 +8847,17 @@ mod tests {
 
         assert_eq!(db.fail_stability_top_up("top-up").unwrap().as_deref(), Some("stable"));
         assert!(db.fail_stability_top_up("top-up").unwrap().is_none());
-        assert!(db.claim_stability_top_up("top-up", None, None).unwrap().is_none(), "a failed top-up can never be booked");
         let saved = db.load_channel("stable").unwrap().unwrap();
         assert_eq!((saved.backing_sats, saved.native_sats), (10_000, 5_000));
         assert_eq!(settlement_outcome(&db), "failed");
+
+        // A claim reported after all means its sats reached the user, so it is booked, once.
+        let claim = db.claim_stability_top_up("top-up", None, None).unwrap().unwrap();
+        assert!(claim.after_failure && !claim.after_release);
+        assert!(db.claim_stability_top_up("top-up", None, None).unwrap().is_none());
+        let saved = db.load_channel("stable").unwrap().unwrap();
+        assert_eq!((saved.backing_sats, saved.native_sats), (12_500, 5_000));
+        assert_eq!(settlement_outcome(&db), "succeeded");
     }
 
     #[test]
